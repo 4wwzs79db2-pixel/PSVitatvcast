@@ -1,37 +1,68 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/display.h>
 #include <psp2/sysmodule.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
 #include <psp2/ctrl.h>
-#include <vita2d.h>
+#include <stdlib.h>
 #include <string.h>
 
-// 0 = starter (blaa), 1 = klar paa port 8080 (groen), -1 = fejl (roed)
+#define SCREEN_W 960
+#define SCREEN_H 544
+#define PITCH    960
+
+static unsigned int make_abgr(unsigned char r, unsigned char g, unsigned char b) {
+    return (0xFFu << 24) | ((unsigned int)b << 16) | ((unsigned int)g << 8) | (unsigned int)r;
+}
+
+static void fill_fb(unsigned int *fb, unsigned int color) {
+    for (int i = 0; i < PITCH * SCREEN_H; i++) {
+        fb[i] = color;
+    }
+}
+
+// 0 = blaa (starter), 1 = groen (klar paa port 8080), -1 = roed (fejl)
 static volatile int state = 0;
 static volatile int running = 1;
 
 static int http_thread(SceSize args, void *argp) {
-    sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    sceKernelDelayThread(1000 * 1000);
 
-    static char net_mem[1024 * 1024];
+    if (sceSysmoduleLoadModule(SCE_SYSMODULE_NET) < 0) {
+        state = -1;
+        return 0;
+    }
+
+    void *net_mem = malloc(1024 * 1024);
+    if (!net_mem) {
+        state = -1;
+        return 0;
+    }
+
     SceNetInitParam initparam;
     initparam.memory = net_mem;
-    initparam.size = sizeof(net_mem);
+    initparam.size = 1024 * 1024;
     initparam.flags = 0;
 
     if (sceNetInit(&initparam) < 0) {
+        free(net_mem);
         state = -1;
         return 0;
     }
 
     if (sceNetCtlInit() < 0) {
+        sceNetTerm();
+        free(net_mem);
         state = -1;
         return 0;
     }
 
     int sock = sceNetSocket("tvcast_srv", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, 0);
     if (sock < 0) {
+        sceNetCtlTerm();
+        sceNetTerm();
+        free(net_mem);
         state = -1;
         return 0;
     }
@@ -47,14 +78,20 @@ static int http_thread(SceSize args, void *argp) {
     addr.sin_addr.s_addr = SCE_NET_INADDR_ANY;
 
     if (sceNetBind(sock, (SceNetSockaddr *)&addr, sizeof(addr)) < 0) {
-        state = -1;
         sceNetSocketClose(sock);
+        sceNetCtlTerm();
+        sceNetTerm();
+        free(net_mem);
+        state = -1;
         return 0;
     }
 
     if (sceNetListen(sock, 4) < 0) {
-        state = -1;
         sceNetSocketClose(sock);
+        sceNetCtlTerm();
+        sceNetTerm();
+        free(net_mem);
+        state = -1;
         return 0;
     }
 
@@ -84,11 +121,24 @@ static int http_thread(SceSize args, void *argp) {
     }
 
     sceNetSocketClose(sock);
+    sceNetCtlTerm();
+    sceNetTerm();
+    free(net_mem);
     return 0;
 }
 
 int main(int argc, char *argv[]) {
-    vita2d_init();
+    SceUID memblock = sceKernelAllocMemBlock(
+        "fb",
+        SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+        PITCH * SCREEN_H * 4,
+        NULL
+    );
+
+    void *fb_base = NULL;
+    sceKernelGetMemBlockBase(memblock, &fb_base);
+    unsigned int *fb = (unsigned int *)fb_base;
+
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
 
     SceUID thid = sceKernelCreateThread("tvcast_http", http_thread, 0x10000100, 0x10000, 0, 0, NULL);
@@ -98,6 +148,15 @@ int main(int argc, char *argv[]) {
         state = -1;
     }
 
+    SceDisplayFrameBuf framebuf;
+    memset(&framebuf, 0, sizeof(framebuf));
+    framebuf.size = sizeof(framebuf);
+    framebuf.base = fb;
+    framebuf.pitch = PITCH;
+    framebuf.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
+    framebuf.width = SCREEN_W;
+    framebuf.height = SCREEN_H;
+
     SceCtrlData pad;
     while (1) {
         sceCtrlPeekBufferPositive(0, &pad, 1);
@@ -105,18 +164,18 @@ int main(int argc, char *argv[]) {
             break;
         }
 
+        unsigned int col;
         if (state == 1) {
-            vita2d_set_clear_color(RGBA8(16, 120, 48, 255));
+            col = make_abgr(16, 120, 48);      // Groen
         } else if (state == -1) {
-            vita2d_set_clear_color(RGBA8(150, 24, 24, 255));
+            col = make_abgr(150, 24, 24);     // Roed
         } else {
-            vita2d_set_clear_color(RGBA8(24, 64, 140, 255));
+            col = make_abgr(24, 64, 140);     // Blaa
         }
 
-        vita2d_start_drawing();
-        vita2d_clear_screen();
-        vita2d_end_drawing();
-        vita2d_swap_buffers();
+        fill_fb(fb, col);
+        sceDisplaySetFrameBuf(&framebuf, SCE_DISPLAY_SETBUF_NEXTFRAME);
+        sceDisplayWaitVblankStart();
     }
 
     running = 0;
@@ -125,7 +184,7 @@ int main(int argc, char *argv[]) {
         sceKernelDeleteThread(thid);
     }
 
-    vita2d_fini();
+    sceKernelFreeMemBlock(memblock);
     sceKernelExitProcess(0);
     return 0;
 }
