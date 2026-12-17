@@ -16,11 +16,58 @@
 #define FB_RAW_BYTES (PITCH * SCREEN_H * 4)
 #define FB_ALIGN_256K ((FB_RAW_BYTES + 0x3FFFFu) & ~0x3FFFFu)
 
-/* Max worst-case RLE buffer: hvert pixel (4 bytes RGBX) + 1 count byte */
-#define RLE_MAX_BYTES (SCREEN_W * SCREEN_H * 5 + 16)
+/* Simpelt ukomprimeret BMP (24-bit) pr. frame i MJPEG-lignende stream */
+#define BMP_HEADER_SIZE 54
+#define BMP_ROW_BYTES   (((SCREEN_W * 3) + 3) & ~3)
+#define BMP_PIXEL_BYTES (BMP_ROW_BYTES * SCREEN_H)
+#define BMP_TOTAL_BYTES (BMP_HEADER_SIZE + BMP_PIXEL_BYTES)
 
 static unsigned int make_abgr(unsigned char r, unsigned char g, unsigned char b) {
     return (0xFFu << 24) | ((unsigned int)b << 16) | ((unsigned int)g << 8) | (unsigned int)r;
+}
+
+static void write_u16_le(unsigned char *p, unsigned short v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+}
+
+static void write_u32_le(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+
+static void build_bmp_header(unsigned char *hdr) {
+    memset(hdr, 0, BMP_HEADER_SIZE);
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    write_u32_le(hdr + 2, BMP_TOTAL_BYTES);
+    write_u32_le(hdr + 10, BMP_HEADER_SIZE);
+    write_u32_le(hdr + 14, 40);
+    write_u32_le(hdr + 18, SCREEN_W);
+    write_u32_le(hdr + 22, SCREEN_H);
+    write_u16_le(hdr + 26, 1);
+    write_u16_le(hdr + 28, 24);
+    write_u32_le(hdr + 34, BMP_PIXEL_BYTES);
+}
+
+static void fill_bmp_pixels(const unsigned int *fb, unsigned char *dst) {
+    /* BMP gemmes fra nederste linje til oeverste linje i BGR */
+    for (int y = 0; y < SCREEN_H; y++) {
+        int src_y = SCREEN_H - 1 - y;
+        const unsigned int *row = fb + (src_y * PITCH);
+        unsigned char *out_row = dst + (y * BMP_ROW_BYTES);
+        for (int x = 0; x < SCREEN_W; x++) {
+            unsigned int px = row[x];
+            unsigned char r = (unsigned char)(px & 0xFFu);
+            unsigned char g = (unsigned char)((px >> 8) & 0xFFu);
+            unsigned char b = (unsigned char)((px >> 16) & 0xFFu);
+            out_row[x * 3 + 0] = b;
+            out_row[x * 3 + 1] = g;
+            out_row[x * 3 + 2] = r;
+        }
+    }
 }
 
 static void draw_test_scene(unsigned int *fb, int tick, int speed) {
@@ -49,44 +96,6 @@ static void draw_test_scene(unsigned int *fb, int tick, int speed) {
             }
         }
     }
-}
-
-/* Pakker ABGR framebuffer til [count:1 byte][R:1][G:1][B:1] pr. run (max 255 pr. run) */
-static int encode_rle(const unsigned int *fb, unsigned char *out, int max_out) {
-    int out_idx = 0;
-    int total = SCREEN_W * SCREEN_H;
-    int i = 0;
-
-    while (i < total) {
-        unsigned int px = fb[i];
-        unsigned char r = (unsigned char)(px & 0xFFu);
-        unsigned char g = (unsigned char)((px >> 8) & 0xFFu);
-        unsigned char b = (unsigned char)((px >> 16) & 0xFFu);
-
-        int run = 1;
-        while (run < 255 && (i + run) < total) {
-            unsigned int next_px = fb[i + run];
-            unsigned char nr = (unsigned char)(next_px & 0xFFu);
-            unsigned char ng = (unsigned char)((next_px >> 8) & 0xFFu);
-            unsigned char nb = (unsigned char)((next_px >> 16) & 0xFFu);
-            if (nr == r && ng == g && nb == b) {
-                run++;
-            } else {
-                break;
-            }
-        }
-
-        if (out_idx + 4 > max_out) {
-            return -1;
-        }
-        out[out_idx++] = (unsigned char)run;
-        out[out_idx++] = r;
-        out[out_idx++] = g;
-        out[out_idx++] = b;
-        i += run;
-    }
-
-    return out_idx;
 }
 
 static volatile int state = 0;     // 0 = blaa, 1 = groen, -1 = roed
@@ -170,8 +179,8 @@ static int http_thread(SceSize args, void *argp) {
         return 0;
     }
 
-    unsigned char *rle_buf = (unsigned char *)malloc(RLE_MAX_BYTES);
-    if (!rle_buf) {
+    unsigned char *bmp_buf = (unsigned char *)malloc(BMP_TOTAL_BYTES);
+    if (!bmp_buf) {
         sceNetSocketClose(sock);
         sceNetCtlTerm();
         sceNetTerm();
@@ -179,6 +188,7 @@ static int http_thread(SceSize args, void *argp) {
         state = -1;
         return 0;
     }
+    build_bmp_header(bmp_buf);
 
     state = 1;
 
@@ -190,40 +200,15 @@ static int http_thread(SceSize args, void *argp) {
         "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{margin:0;background:#000;color:#fff;font-family:sans-serif;text-align:center;}</style></head>"
         "<body>"
-        "<p id='info' style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 3 (RLE)</p>"
-        "<canvas id='c' width='960' height='544' style='width:100%;max-width:1280px;background:#111;'></canvas>"
-        "<script>"
-        "const canvas = document.getElementById('c');"
-        "const ctx = canvas.getContext('2d');"
-        "const info = document.getElementById('info');"
-        "const img = ctx.createImageData(960, 544);"
-        "const dst = img.data;"
-        "let frames = 0, lastFpsTime = performance.now();"
-        "async function pollFrame() {"
-        "  try {"
-        "    const res = await fetch('/frame.rle?t=' + Date.now(), { cache: 'no-store' });"
-        "    const src = new Uint8Array(await res.arrayBuffer());"
-        "    let s = 0, d = 0;"
-        "    while (s + 3 < src.length && d + 3 < dst.length) {"
-        "      const count = src[s++];"
-        "      const r = src[s++], g = src[s++], b = src[s++];"
-        "      for (let k = 0; k < count && d + 3 < dst.length; k++) {"
-        "        dst[d++] = r; dst[d++] = g; dst[d++] = b; dst[d++] = 255;"
-        "      }"
-        "    }"
-        "    ctx.putImageData(img, 0, 0);"
-        "    frames++;"
-        "    const now = performance.now();"
-        "    if (now - lastFpsTime >= 1000) {"
-        "      info.textContent = 'PS Vita TV Cast - Test 3 | FPS: ' + frames + ' | KB: ' + Math.round(src.length / 1024);"
-        "      frames = 0;"
-        "      lastFpsTime = now;"
-        "    }"
-        "  } catch (e) {}"
-        "  setTimeout(pollFrame, 15);"
-        "}"
-        "pollFrame();"
-        "</script></body></html>";
+        "<p style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 4 (Stream)</p>"
+        "<img src='/stream.mjpeg' style='width:100%;max-width:1280px;background:#111;' />"
+        "</body></html>";
+
+    const char *stream_hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n";
 
     while (running) {
         SceNetSockaddrIn client_addr;
@@ -234,22 +219,23 @@ static int http_thread(SceSize args, void *argp) {
             int r = sceNetRecv(client, req, sizeof(req) - 1, 0);
             if (r > 0) {
                 req[r] = '\0';
-                if (strncmp(req, "GET /frame.rle", 14) == 0 && g_fb) {
-                    int rle_len = encode_rle(g_fb, rle_buf, RLE_MAX_BYTES);
-                    if (rle_len > 0) {
-                        char http_img_hdr[256];
-                        int http_hdr_len = snprintf(
-                            http_img_hdr,
-                            sizeof(http_img_hdr),
-                            "HTTP/1.1 200 OK\r\n"
-                            "Content-Type: application/octet-stream\r\n"
-                            "Content-Length: %d\r\n"
-                            "Cache-Control: no-store\r\n"
-                            "Connection: close\r\n\r\n",
-                            rle_len
-                        );
-                        send_all(client, http_img_hdr, http_hdr_len);
-                        send_all(client, (const char *)rle_buf, rle_len);
+                if (strncmp(req, "GET /stream.mjpeg", 17) == 0 && g_fb) {
+                    if (send_all(client, stream_hdr, (int)strlen(stream_hdr)) == 0) {
+                        while (running) {
+                            fill_bmp_pixels(g_fb, bmp_buf + BMP_HEADER_SIZE);
+                            char part_hdr[160];
+                            int part_len = snprintf(
+                                part_hdr,
+                                sizeof(part_hdr),
+                                "--frame\r\n"
+                                "Content-Type: image/bmp\r\n"
+                                "Content-Length: %d\r\n\r\n",
+                                BMP_TOTAL_BYTES
+                            );
+                            if (send_all(client, part_hdr, part_len) < 0) break;
+                            if (send_all(client, (const char *)bmp_buf, BMP_TOTAL_BYTES) < 0) break;
+                            sceKernelDelayThread(15 * 1000);
+                        }
                     }
                 } else {
                     send_all(client, html_page, (int)strlen(html_page));
@@ -261,7 +247,7 @@ static int http_thread(SceSize args, void *argp) {
         }
     }
 
-    free(rle_buf);
+    free(bmp_buf);
     sceNetSocketClose(sock);
     sceNetCtlTerm();
     sceNetTerm();
