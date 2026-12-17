@@ -21,16 +21,12 @@ add_executable(PSVitatvcast
 )
 
 target_link_libraries(PSVitatvcast
-  vita2d
   SceDisplay_stub
-  SceGxm_stub
-  SceSharedFb_stub
   SceSysmodule_stub
   SceNet_stub
   SceNetCtl_stub
   SceCtrl_stub
   SceKernelThreadMgr_stub
-  m
 )
 
 vita_create_self(eboot.bin PSVitatvcast)
