@@ -14,13 +14,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Build plugin
+      - name: Build VPK
         run: |
           cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake"
           cmake --build build
 
-      - name: Upload plugin
+      - name: Upload VPK
         uses: actions/upload-artifact@v4
         with:
-          name: PSVitatvcast-plugin
-          path: build/tvcast.suprx
+          name: PSVitatvcast-vpk
+          path: build/PSVitatvcast.vpk
