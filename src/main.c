@@ -16,6 +16,9 @@
 #define FB_RAW_BYTES (PITCH * SCREEN_H * 4)
 #define FB_ALIGN_256K ((FB_RAW_BYTES + 0x3FFFFu) & ~0x3FFFFu)
 
+/* Max worst-case RLE buffer: hvert pixel (4 bytes RGBX) + 1 count byte */
+#define RLE_MAX_BYTES (SCREEN_W * SCREEN_H * 5 + 16)
+
 static unsigned int make_abgr(unsigned char r, unsigned char g, unsigned char b) {
     return (0xFFu << 24) | ((unsigned int)b << 16) | ((unsigned int)g << 8) | (unsigned int)r;
 }
@@ -46,6 +49,44 @@ static void draw_test_scene(unsigned int *fb, int tick, int speed) {
             }
         }
     }
+}
+
+/* Pakker ABGR framebuffer til [count:1 byte][R:1][G:1][B:1] pr. run (max 255 pr. run) */
+static int encode_rle(const unsigned int *fb, unsigned char *out, int max_out) {
+    int out_idx = 0;
+    int total = SCREEN_W * SCREEN_H;
+    int i = 0;
+
+    while (i < total) {
+        unsigned int px = fb[i];
+        unsigned char r = (unsigned char)(px & 0xFFu);
+        unsigned char g = (unsigned char)((px >> 8) & 0xFFu);
+        unsigned char b = (unsigned char)((px >> 16) & 0xFFu);
+
+        int run = 1;
+        while (run < 255 && (i + run) < total) {
+            unsigned int next_px = fb[i + run];
+            unsigned char nr = (unsigned char)(next_px & 0xFFu);
+            unsigned char ng = (unsigned char)((next_px >> 8) & 0xFFu);
+            unsigned char nb = (unsigned char)((next_px >> 16) & 0xFFu);
+            if (nr == r && ng == g && nb == b) {
+                run++;
+            } else {
+                break;
+            }
+        }
+
+        if (out_idx + 4 > max_out) {
+            return -1;
+        }
+        out[out_idx++] = (unsigned char)run;
+        out[out_idx++] = r;
+        out[out_idx++] = g;
+        out[out_idx++] = b;
+        i += run;
+    }
+
+    return out_idx;
 }
 
 static volatile int state = 0;     // 0 = blaa, 1 = groen, -1 = roed
@@ -129,8 +170,8 @@ static int http_thread(SceSize args, void *argp) {
         return 0;
     }
 
-    unsigned char *rgba_buf = (unsigned char *)malloc(SCREEN_W * SCREEN_H * 4);
-    if (!rgba_buf) {
+    unsigned char *rle_buf = (unsigned char *)malloc(RLE_MAX_BYTES);
+    if (!rle_buf) {
         sceNetSocketClose(sock);
         sceNetCtlTerm();
         sceNetTerm();
@@ -149,44 +190,40 @@ static int http_thread(SceSize args, void *argp) {
         "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{margin:0;background:#000;color:#fff;font-family:sans-serif;text-align:center;}</style></head>"
         "<body>"
-        "<p id='info' style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 2</p>"
+        "<p id='info' style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 3 (RLE)</p>"
         "<canvas id='c' width='960' height='544' style='width:100%;max-width:1280px;background:#111;'></canvas>"
         "<script>"
         "const canvas = document.getElementById('c');"
         "const ctx = canvas.getContext('2d');"
         "const info = document.getElementById('info');"
+        "const img = ctx.createImageData(960, 544);"
+        "const dst = img.data;"
         "let frames = 0, lastFpsTime = performance.now();"
         "async function pollFrame() {"
         "  try {"
-        "    const res = await fetch('/frame.raw?t=' + Date.now(), { cache: 'no-store' });"
-        "    const ab = await res.arrayBuffer();"
-        "    const img = new ImageData(new Uint8ClampedArray(ab), 960, 544);"
+        "    const res = await fetch('/frame.rle?t=' + Date.now(), { cache: 'no-store' });"
+        "    const src = new Uint8Array(await res.arrayBuffer());"
+        "    let s = 0, d = 0;"
+        "    while (s + 3 < src.length && d + 3 < dst.length) {"
+        "      const count = src[s++];"
+        "      const r = src[s++], g = src[s++], b = src[s++];"
+        "      for (let k = 0; k < count && d + 3 < dst.length; k++) {"
+        "        dst[d++] = r; dst[d++] = g; dst[d++] = b; dst[d++] = 255;"
+        "      }"
+        "    }"
         "    ctx.putImageData(img, 0, 0);"
         "    frames++;"
         "    const now = performance.now();"
         "    if (now - lastFpsTime >= 1000) {"
-        "      info.textContent = 'PS Vita TV Cast - Test 2 | FPS: ' + frames;"
+        "      info.textContent = 'PS Vita TV Cast - Test 3 | FPS: ' + frames + ' | KB: ' + Math.round(src.length / 1024);"
         "      frames = 0;"
         "      lastFpsTime = now;"
         "    }"
         "  } catch (e) {}"
-        "  setTimeout(pollFrame, 40);"
+        "  setTimeout(pollFrame, 15);"
         "}"
         "pollFrame();"
         "</script></body></html>";
-
-    char http_img_hdr[256];
-    int raw_len = SCREEN_W * SCREEN_H * 4;
-    int http_hdr_len = snprintf(
-        http_img_hdr,
-        sizeof(http_img_hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/octet-stream\r\n"
-        "Content-Length: %d\r\n"
-        "Cache-Control: no-store\r\n"
-        "Connection: close\r\n\r\n",
-        raw_len
-    );
 
     while (running) {
         SceNetSockaddrIn client_addr;
@@ -197,31 +234,34 @@ static int http_thread(SceSize args, void *argp) {
             int r = sceNetRecv(client, req, sizeof(req) - 1, 0);
             if (r > 0) {
                 req[r] = '\0';
-                if (strncmp(req, "GET /frame.raw", 14) == 0 && g_fb) {
-                    int idx = 0;
-                    for (int y = 0; y < SCREEN_H; y++) {
-                        unsigned int *row = g_fb + (y * PITCH);
-                        for (int x = 0; x < SCREEN_W; x++) {
-                            unsigned int px = row[x];
-                            rgba_buf[idx++] = (unsigned char)(px & 0xFFu);         // R
-                            rgba_buf[idx++] = (unsigned char)((px >> 8) & 0xFFu);  // G
-                            rgba_buf[idx++] = (unsigned char)((px >> 16) & 0xFFu); // B
-                            rgba_buf[idx++] = 255;                                 // A
-                        }
+                if (strncmp(req, "GET /frame.rle", 14) == 0 && g_fb) {
+                    int rle_len = encode_rle(g_fb, rle_buf, RLE_MAX_BYTES);
+                    if (rle_len > 0) {
+                        char http_img_hdr[256];
+                        int http_hdr_len = snprintf(
+                            http_img_hdr,
+                            sizeof(http_img_hdr),
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: application/octet-stream\r\n"
+                            "Content-Length: %d\r\n"
+                            "Cache-Control: no-store\r\n"
+                            "Connection: close\r\n\r\n",
+                            rle_len
+                        );
+                        send_all(client, http_img_hdr, http_hdr_len);
+                        send_all(client, (const char *)rle_buf, rle_len);
                     }
-                    send_all(client, http_img_hdr, http_hdr_len);
-                    send_all(client, (const char *)rgba_buf, raw_len);
                 } else {
                     send_all(client, html_page, (int)strlen(html_page));
                 }
             }
             sceNetSocketClose(client);
         } else {
-            sceKernelDelayThread(30 * 1000);
+            sceKernelDelayThread(20 * 1000);
         }
     }
 
-    free(rgba_buf);
+    free(rle_buf);
     sceNetSocketClose(sock);
     sceNetCtlTerm();
     sceNetTerm();
