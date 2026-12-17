@@ -16,10 +16,12 @@
 #define FB_RAW_BYTES (PITCH * SCREEN_H * 4)
 #define FB_ALIGN_256K ((FB_RAW_BYTES + 0x3FFFFu) & ~0x3FFFFu)
 
-/* Simpelt ukomprimeret BMP (24-bit) pr. frame i MJPEG-lignende stream */
+/* Test 5: Stream i 480x272 (24-bit BMP) for 4x lavere datamaengde pr. frame */
+#define STREAM_W 480
+#define STREAM_H 272
 #define BMP_HEADER_SIZE 54
-#define BMP_ROW_BYTES   (((SCREEN_W * 3) + 3) & ~3)
-#define BMP_PIXEL_BYTES (BMP_ROW_BYTES * SCREEN_H)
+#define BMP_ROW_BYTES   (((STREAM_W * 3) + 3) & ~3)
+#define BMP_PIXEL_BYTES (BMP_ROW_BYTES * STREAM_H)
 #define BMP_TOTAL_BYTES (BMP_HEADER_SIZE + BMP_PIXEL_BYTES)
 
 static unsigned int make_abgr(unsigned char r, unsigned char g, unsigned char b) {
@@ -45,21 +47,21 @@ static void build_bmp_header(unsigned char *hdr) {
     write_u32_le(hdr + 2, BMP_TOTAL_BYTES);
     write_u32_le(hdr + 10, BMP_HEADER_SIZE);
     write_u32_le(hdr + 14, 40);
-    write_u32_le(hdr + 18, SCREEN_W);
-    write_u32_le(hdr + 22, SCREEN_H);
+    write_u32_le(hdr + 18, STREAM_W);
+    write_u32_le(hdr + 22, STREAM_H);
     write_u16_le(hdr + 26, 1);
     write_u16_le(hdr + 28, 24);
     write_u32_le(hdr + 34, BMP_PIXEL_BYTES);
 }
 
-static void fill_bmp_pixels(const unsigned int *fb, unsigned char *dst) {
-    /* BMP gemmes fra nederste linje til oeverste linje i BGR */
-    for (int y = 0; y < SCREEN_H; y++) {
-        int src_y = SCREEN_H - 1 - y;
+static void fill_bmp_pixels_halfres(const unsigned int *fb, unsigned char *dst) {
+    /* Nedsampler 960x544 til 480x272 (hver 2. pixel og hver 2. linje) i BMP BGR-raekkefoelge */
+    for (int y = 0; y < STREAM_H; y++) {
+        int src_y = (SCREEN_H - 1) - (y * 2);
         const unsigned int *row = fb + (src_y * PITCH);
         unsigned char *out_row = dst + (y * BMP_ROW_BYTES);
-        for (int x = 0; x < SCREEN_W; x++) {
-            unsigned int px = row[x];
+        for (int x = 0; x < STREAM_W; x++) {
+            unsigned int px = row[x * 2];
             unsigned char r = (unsigned char)(px & 0xFFu);
             unsigned char g = (unsigned char)((px >> 8) & 0xFFu);
             unsigned char b = (unsigned char)((px >> 16) & 0xFFu);
@@ -200,7 +202,7 @@ static int http_thread(SceSize args, void *argp) {
         "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{margin:0;background:#000;color:#fff;font-family:sans-serif;text-align:center;}</style></head>"
         "<body>"
-        "<p style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 4 (Stream)</p>"
+        "<p style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 5 (480x272 Stream)</p>"
         "<img src='/stream.mjpeg' style='width:100%;max-width:1280px;background:#111;' />"
         "</body></html>";
 
@@ -222,7 +224,7 @@ static int http_thread(SceSize args, void *argp) {
                 if (strncmp(req, "GET /stream.mjpeg", 17) == 0 && g_fb) {
                     if (send_all(client, stream_hdr, (int)strlen(stream_hdr)) == 0) {
                         while (running) {
-                            fill_bmp_pixels(g_fb, bmp_buf + BMP_HEADER_SIZE);
+                            fill_bmp_pixels_halfres(g_fb, bmp_buf + BMP_HEADER_SIZE);
                             char part_hdr[160];
                             int part_len = snprintf(
                                 part_hdr,
@@ -234,7 +236,6 @@ static int http_thread(SceSize args, void *argp) {
                             );
                             if (send_all(client, part_hdr, part_len) < 0) break;
                             if (send_all(client, (const char *)bmp_buf, BMP_TOTAL_BYTES) < 0) break;
-                            sceKernelDelayThread(15 * 1000);
                         }
                     }
                 } else {
@@ -243,7 +244,7 @@ static int http_thread(SceSize args, void *argp) {
             }
             sceNetSocketClose(client);
         } else {
-            sceKernelDelayThread(20 * 1000);
+            sceKernelDelayThread(10 * 1000);
         }
     }
 
