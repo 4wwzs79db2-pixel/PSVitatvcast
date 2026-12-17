@@ -12,6 +12,8 @@
 #define SCREEN_W 960
 #define SCREEN_H 544
 #define PITCH    960
+#define FB_RAW_BYTES (PITCH * SCREEN_H * 4)
+#define FB_ALIGN_256K ((FB_RAW_BYTES + 0x3FFFFu) & ~0x3FFFFu)
 
 static unsigned int make_abgr(unsigned char r, unsigned char g, unsigned char b) {
     return (0xFFu << 24) | ((unsigned int)b << 16) | ((unsigned int)g << 8) | (unsigned int)r;
@@ -132,12 +134,15 @@ int main(int argc, char *argv[]) {
     SceUID memblock = sceKernelAllocMemBlock(
         "fb",
         SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
-        PITCH * SCREEN_H * 4,
+        FB_ALIGN_256K,
         NULL
     );
 
     void *fb_base = NULL;
-    sceKernelGetMemBlockBase(memblock, &fb_base);
+    if (memblock < 0 || sceKernelGetMemBlockBase(memblock, &fb_base) < 0 || !fb_base) {
+        sceKernelExitProcess(0);
+        return 0;
+    }
     unsigned int *fb = (unsigned int *)fb_base;
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
