@@ -24,7 +24,6 @@ target_link_libraries(PSVitatvcast
   vita2d
   SceDisplay_stub
   SceGxm_stub
-  SceFont_stub
   SceSysmodule_stub
   SceNet_stub
   SceNetCtl_stub
