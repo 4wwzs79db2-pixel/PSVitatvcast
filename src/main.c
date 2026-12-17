@@ -16,25 +16,31 @@
 #define FB_RAW_BYTES (PITCH * SCREEN_H * 4)
 #define FB_ALIGN_256K ((FB_RAW_BYTES + 0x3FFFFu) & ~0x3FFFFu)
 
-#define PPM_HEADER_MAX 64
-#define PPM_RGB_BYTES (SCREEN_W * SCREEN_H * 3)
-
 static unsigned int make_abgr(unsigned char r, unsigned char g, unsigned char b) {
     return (0xFFu << 24) | ((unsigned int)b << 16) | ((unsigned int)g << 8) | (unsigned int)r;
 }
 
-static void draw_test_scene(unsigned int *fb, int tick) {
+static void draw_test_scene(unsigned int *fb, int tick, int speed) {
     unsigned int bg = make_abgr(16, 120, 48);      // Groen baggrund
-    unsigned int bar = make_abgr(255, 220, 40);   // Gul bevægelig bjælke
+    unsigned int bar = make_abgr(255, 220, 40);   // Gul blok
+    unsigned int acc = make_abgr(40, 180, 255);  // Blaa kant/markoer
 
-    int bar_w = 120;
-    int bar_x = (tick * 16) % (SCREEN_W - bar_w);
+    int bar_w = 180;
+    int bar_h = 220;
+    int range_x = SCREEN_W - bar_w;
+    int pos = (tick * speed) % (range_x * 2);
+    int bar_x = (pos < range_x) ? pos : (range_x * 2 - pos);
+    int bar_y = (SCREEN_H - bar_h) / 2;
 
     for (int y = 0; y < SCREEN_H; y++) {
         unsigned int *row = fb + (y * PITCH);
         for (int x = 0; x < SCREEN_W; x++) {
-            if (x >= bar_x && x < bar_x + bar_w && y > 140 && y < 404) {
-                row[x] = bar;
+            if (x >= bar_x && x < bar_x + bar_w && y >= bar_y && y < bar_y + bar_h) {
+                if (x < bar_x + 12 || x >= bar_x + bar_w - 12) {
+                    row[x] = acc;
+                } else {
+                    row[x] = bar;
+                }
             } else {
                 row[x] = bg;
             }
@@ -42,9 +48,11 @@ static void draw_test_scene(unsigned int *fb, int tick) {
     }
 }
 
-static volatile int state = 0;   // 0 = blaa, 1 = groen, -1 = roed
+static volatile int state = 0;     // 0 = blaa, 1 = groen, -1 = roed
 static volatile int running = 1;
 static volatile int anim_tick = 0;
+static volatile int anim_speed = 12;
+static volatile int paused = 0;
 static unsigned int *g_fb = NULL;
 
 static int send_all(int sock, const char *data, int len) {
@@ -121,8 +129,8 @@ static int http_thread(SceSize args, void *argp) {
         return 0;
     }
 
-    unsigned char *rgb_buf = (unsigned char *)malloc(PPM_RGB_BYTES);
-    if (!rgb_buf) {
+    unsigned char *rgba_buf = (unsigned char *)malloc(SCREEN_W * SCREEN_H * 4);
+    if (!rgba_buf) {
         sceNetSocketClose(sock);
         sceNetCtlTerm();
         sceNetTerm();
@@ -141,38 +149,34 @@ static int http_thread(SceSize args, void *argp) {
         "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{margin:0;background:#000;color:#fff;font-family:sans-serif;text-align:center;}</style></head>"
         "<body>"
-        "<p style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 1</p>"
+        "<p id='info' style='margin:8px;font-size:14px;'>PS Vita TV Cast - Test 2</p>"
         "<canvas id='c' width='960' height='544' style='width:100%;max-width:1280px;background:#111;'></canvas>"
         "<script>"
         "const canvas = document.getElementById('c');"
         "const ctx = canvas.getContext('2d');"
+        "const info = document.getElementById('info');"
+        "let frames = 0, lastFpsTime = performance.now();"
         "async function pollFrame() {"
         "  try {"
-        "    const res = await fetch('/frame.ppm?t=' + Date.now(), { cache: 'no-store' });"
-        "    const buf = new Uint8Array(await res.arrayBuffer());"
-        "    let newlines = 0, i = 0;"
-        "    while (i < buf.length && newlines < 3) { if (buf[i++] === 10) newlines++; }"
-        "    const pixels = buf.subarray(i);"
-        "    const img = ctx.createImageData(960, 544);"
-        "    let p = 0;"
-        "    for (let j = 0; j < pixels.length; j += 3) {"
-        "      img.data[p++] = pixels[j];"
-        "      img.data[p++] = pixels[j + 1];"
-        "      img.data[p++] = pixels[j + 2];"
-        "      img.data[p++] = 255;"
-        "    }"
+        "    const res = await fetch('/frame.raw?t=' + Date.now(), { cache: 'no-store' });"
+        "    const ab = await res.arrayBuffer();"
+        "    const img = new ImageData(new Uint8ClampedArray(ab), 960, 544);"
         "    ctx.putImageData(img, 0, 0);"
+        "    frames++;"
+        "    const now = performance.now();"
+        "    if (now - lastFpsTime >= 1000) {"
+        "      info.textContent = 'PS Vita TV Cast - Test 2 | FPS: ' + frames;"
+        "      frames = 0;"
+        "      lastFpsTime = now;"
+        "    }"
         "  } catch (e) {}"
-        "  setTimeout(pollFrame, 120);"
+        "  setTimeout(pollFrame, 40);"
         "}"
         "pollFrame();"
         "</script></body></html>";
 
-    char ppm_header[PPM_HEADER_MAX];
-    int hdr_len = snprintf(ppm_header, sizeof(ppm_header), "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
-
     char http_img_hdr[256];
-    int total_body_len = hdr_len + PPM_RGB_BYTES;
+    int raw_len = SCREEN_W * SCREEN_H * 4;
     int http_hdr_len = snprintf(
         http_img_hdr,
         sizeof(http_img_hdr),
@@ -181,7 +185,7 @@ static int http_thread(SceSize args, void *argp) {
         "Content-Length: %d\r\n"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n",
-        total_body_len
+        raw_len
     );
 
     while (running) {
@@ -193,31 +197,31 @@ static int http_thread(SceSize args, void *argp) {
             int r = sceNetRecv(client, req, sizeof(req) - 1, 0);
             if (r > 0) {
                 req[r] = '\0';
-                if (strncmp(req, "GET /frame.ppm", 14) == 0 && g_fb) {
+                if (strncmp(req, "GET /frame.raw", 14) == 0 && g_fb) {
                     int idx = 0;
                     for (int y = 0; y < SCREEN_H; y++) {
                         unsigned int *row = g_fb + (y * PITCH);
                         for (int x = 0; x < SCREEN_W; x++) {
                             unsigned int px = row[x];
-                            rgb_buf[idx++] = (unsigned char)(px & 0xFFu);         // R
-                            rgb_buf[idx++] = (unsigned char)((px >> 8) & 0xFFu);  // G
-                            rgb_buf[idx++] = (unsigned char)((px >> 16) & 0xFFu); // B
+                            rgba_buf[idx++] = (unsigned char)(px & 0xFFu);         // R
+                            rgba_buf[idx++] = (unsigned char)((px >> 8) & 0xFFu);  // G
+                            rgba_buf[idx++] = (unsigned char)((px >> 16) & 0xFFu); // B
+                            rgba_buf[idx++] = 255;                                 // A
                         }
                     }
                     send_all(client, http_img_hdr, http_hdr_len);
-                    send_all(client, ppm_header, hdr_len);
-                    send_all(client, (const char *)rgb_buf, PPM_RGB_BYTES);
+                    send_all(client, (const char *)rgba_buf, raw_len);
                 } else {
                     send_all(client, html_page, (int)strlen(html_page));
                 }
             }
             sceNetSocketClose(client);
         } else {
-            sceKernelDelayThread(50 * 1000);
+            sceKernelDelayThread(30 * 1000);
         }
     }
 
-    free(rgb_buf);
+    free(rgba_buf);
     sceNetSocketClose(sock);
     sceNetCtlTerm();
     sceNetTerm();
@@ -260,18 +264,30 @@ int main(int argc, char *argv[]) {
     framebuf.height = SCREEN_H;
 
     SceCtrlData pad;
-    int frame_counter = 0;
+    unsigned int prev_buttons = 0;
     while (1) {
         sceCtrlPeekBufferPositive(0, &pad, 1);
-        if (pad.buttons & SCE_CTRL_START) {
+        unsigned int pressed = pad.buttons & ~prev_buttons;
+        prev_buttons = pad.buttons;
+
+        if (pressed & SCE_CTRL_START) {
             break;
+        }
+        if (pressed & SCE_CTRL_CROSS) {
+            paused = !paused;
+        }
+        if (pressed & SCE_CTRL_RIGHT) {
+            if (anim_speed < 40) anim_speed += 4;
+        }
+        if (pressed & SCE_CTRL_LEFT) {
+            if (anim_speed > 4) anim_speed -= 4;
         }
 
         if (state == 1) {
-            if ((frame_counter % 4) == 0) {
+            if (!paused) {
                 anim_tick++;
             }
-            draw_test_scene(fb, anim_tick);
+            draw_test_scene(fb, anim_tick, anim_speed);
         } else if (state == -1) {
             unsigned int red = make_abgr(150, 24, 24);
             for (int i = 0; i < PITCH * SCREEN_H; i++) fb[i] = red;
@@ -282,7 +298,6 @@ int main(int argc, char *argv[]) {
 
         sceDisplaySetFrameBuf(&framebuf, SCE_DISPLAY_SETBUF_NEXTFRAME);
         sceDisplayWaitVblankStart();
-        frame_counter++;
     }
 
     running = 0;
